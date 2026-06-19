@@ -32,6 +32,7 @@ from sqlalchemy import (
     Column,
     ForeignKey,
     Integer,
+    select,
     String,
     Table,
     Text,
@@ -64,10 +65,14 @@ def copy_dashboard(_mapper: Mapper, _connection: Connection, target: Dashboard) 
         return
 
     session = sqla.inspect(target).session  # pylint: disable=disallowed-name
-    new_user = session.query(User).filter_by(id=target.id).first()
+    new_user = session.execute(
+        select(User).filter_by(id=target.id)
+    ).scalar_one_or_none()
 
     # copy template dashboard to user
-    template = session.query(Dashboard).filter_by(id=int(dashboard_id)).first()
+    template = session.execute(
+        select(Dashboard).filter_by(id=int(dashboard_id))
+    ).scalar_one_or_none()
     dashboard = Dashboard(
         dashboard_title=template.dashboard_title,
         position_json=template.position_json,
@@ -366,12 +371,11 @@ class Dashboard(CoreDashboard, AuditMixinNullable, ImportExportMixin):
         for dashboard_id in dashboard_ids:
             # make sure that dashboard_id is an integer
             dashboard_id = int(dashboard_id)
-            dashboard = (
-                db.session.query(Dashboard)
+            dashboard = db.session.execute(
+                select(Dashboard)
                 .options(subqueryload(Dashboard.slices))
                 .filter_by(id=dashboard_id)
-                .first()
-            )
+            ).scalar_one_or_none()
             # remove ids and relations (like owners, created by, slices, ...)
             copied_dashboard = dashboard.copy()
             for slc in dashboard.slices:
@@ -429,8 +433,9 @@ class Dashboard(CoreDashboard, AuditMixinNullable, ImportExportMixin):
 
     @classmethod
     def get(cls, id_or_slug: str | int) -> Dashboard:
-        qry = db.session.query(Dashboard).filter(id_or_slug_filter(id_or_slug))
-        return qry.one_or_none()
+        return db.session.execute(
+            select(Dashboard).filter(id_or_slug_filter(id_or_slug))
+        ).scalar_one_or_none()
 
     def raise_for_access(self) -> None:
         """
