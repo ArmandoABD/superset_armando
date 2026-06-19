@@ -21,7 +21,7 @@ from flask import request, Response
 from flask_appbuilder import expose
 from flask_appbuilder.security.decorators import has_access, has_access_api
 from flask_babel import gettext as __
-from sqlalchemy import and_
+from sqlalchemy import and_, delete, select, update
 
 from superset import db
 from superset.models.sql_lab import Query, TableSchema, TabState
@@ -48,7 +48,9 @@ class SavedQueryView(BaseSupersetView):
 
 
 def _get_owner_id(tab_state_id: int) -> int:
-    return db.session.query(TabState.user_id).filter_by(id=tab_state_id).scalar()
+    return db.session.execute(
+        select(TabState.user_id).filter_by(id=tab_state_id)
+    ).scalar()
 
 
 class TabStateView(BaseSupersetView):
@@ -72,10 +74,8 @@ class TabStateView(BaseSupersetView):
                 saved_query_id=query_editor.get("remoteId"),
                 template_params=query_editor.get("templateParams"),
             )
-            (
-                db.session.query(TabState)
-                .filter_by(user_id=get_user_id())
-                .update({"active": False})
+            db.session.execute(
+                update(TabState).filter_by(user_id=get_user_id()).values(active=False)
             )
             db.session.add(tab_state)
             db.session.commit()
@@ -94,12 +94,16 @@ class TabStateView(BaseSupersetView):
             if owner_id != get_user_id():
                 return Response(status=403)
 
-            db.session.query(TabState).filter(TabState.id == tab_state_id).delete(
-                synchronize_session=False
+            db.session.execute(
+                delete(TabState)
+                .where(TabState.id == tab_state_id)
+                .execution_options(synchronize_session=False)
             )
-            db.session.query(TableSchema).filter(
-                TableSchema.tab_state_id == tab_state_id
-            ).delete(synchronize_session=False)
+            db.session.execute(
+                delete(TableSchema)
+                .where(TableSchema.tab_state_id == tab_state_id)
+                .execution_options(synchronize_session=False)
+            )
             db.session.commit()
             return json_success(json.dumps("OK"))
         except Exception as ex:  # pylint: disable=broad-except
@@ -115,7 +119,11 @@ class TabStateView(BaseSupersetView):
         if owner_id != get_user_id():
             return Response(status=403)
 
-        tab_state = db.session.query(TabState).filter_by(id=tab_state_id).first()
+        tab_state = (
+            db.session.execute(select(TabState).filter_by(id=tab_state_id))
+            .scalars()
+            .first()
+        )
         if tab_state is None:
             return Response(status=404)
         return json_success(
@@ -132,10 +140,10 @@ class TabStateView(BaseSupersetView):
             if owner_id != get_user_id():
                 return Response(status=403)
 
-            (
-                db.session.query(TabState)
+            db.session.execute(
+                update(TabState)
                 .filter_by(user_id=get_user_id())
-                .update({"active": TabState.id == tab_state_id})
+                .values(active=TabState.id == tab_state_id)
             )
             db.session.commit()
             return json_success(json.dumps(tab_state_id))
@@ -154,7 +162,9 @@ class TabStateView(BaseSupersetView):
 
         try:
             fields = {k: json.loads(v) for k, v in request.form.to_dict().items()}
-            db.session.query(TabState).filter_by(id=tab_state_id).update(fields)
+            db.session.execute(
+                update(TabState).filter_by(id=tab_state_id).values(**fields)
+            )
             db.session.commit()
             return json_success(json.dumps(tab_state_id))
         except Exception as ex:  # pylint: disable=broad-except
@@ -172,8 +182,10 @@ class TabStateView(BaseSupersetView):
                 return Response(status=403)
 
             client_id = json.loads(request.form["queryId"])
-            db.session.query(Query).filter_by(client_id=client_id).update(
-                {"sql_editor_id": tab_state_id}
+            db.session.execute(
+                update(Query)
+                .filter_by(client_id=client_id)
+                .values(sql_editor_id=tab_state_id)
             )
             db.session.commit()
             return json_success(json.dumps(tab_state_id))
@@ -188,31 +200,46 @@ class TabStateView(BaseSupersetView):
             # Before deleting the query, ensure it's not tied to any
             # active tab as the last query. If so, replace the query
             # with the latest one created in that tab
-            tab_state_query = db.session.query(TabState).filter_by(
-                id=tab_state_id, latest_query_id=client_id
-            )
-            if tab_state_query.count():
-                query = (
-                    db.session.query(Query)
-                    .filter(
-                        and_(
-                            Query.client_id != client_id,
-                            Query.user_id == get_user_id(),
-                            Query.sql_editor_id == str(tab_state_id),
-                        ),
+            tab_state_exists = (
+                db.session.execute(
+                    select(TabState).filter_by(
+                        id=tab_state_id, latest_query_id=client_id
                     )
-                    .order_by(Query.id.desc())
+                )
+                .scalars()
+                .first()
+            )
+            if tab_state_exists:
+                query = (
+                    db.session.execute(
+                        select(Query)
+                        .where(
+                            and_(
+                                Query.client_id != client_id,
+                                Query.user_id == get_user_id(),
+                                Query.sql_editor_id == str(tab_state_id),
+                            ),
+                        )
+                        .order_by(Query.id.desc())
+                    )
+                    .scalars()
                     .first()
                 )
-                tab_state_query.update(
-                    {"latest_query_id": query.client_id if query else None}
+                db.session.execute(
+                    update(TabState)
+                    .filter_by(id=tab_state_id, latest_query_id=client_id)
+                    .values(latest_query_id=query.client_id if query else None)
                 )
 
-            db.session.query(Query).filter_by(
-                client_id=client_id,
-                user_id=get_user_id(),
-                sql_editor_id=str(tab_state_id),
-            ).delete(synchronize_session=False)
+            db.session.execute(
+                delete(Query)
+                .filter_by(
+                    client_id=client_id,
+                    user_id=get_user_id(),
+                    sql_editor_id=str(tab_state_id),
+                )
+                .execution_options(synchronize_session=False)
+            )
             db.session.commit()
             return json_success(json.dumps("OK"))
         except Exception as ex:  # pylint: disable=broad-except
@@ -232,13 +259,17 @@ class TableSchemaView(BaseSupersetView):
                 return json_error_response(__("Forbidden"), status=403)
 
             # delete any existing table schema
-            db.session.query(TableSchema).filter(
-                TableSchema.tab_state_id == tab_state_id,
-                TableSchema.database_id == table["dbId"],
-                TableSchema.catalog == table.get("catalog"),
-                TableSchema.schema == table["schema"],
-                TableSchema.table == table["name"],
-            ).delete(synchronize_session=False)
+            db.session.execute(
+                delete(TableSchema)
+                .where(
+                    TableSchema.tab_state_id == tab_state_id,
+                    TableSchema.database_id == table["dbId"],
+                    TableSchema.catalog == table.get("catalog"),
+                    TableSchema.schema == table["schema"],
+                    TableSchema.table == table["name"],
+                )
+                .execution_options(synchronize_session=False)
+            )
 
             table_schema = TableSchema(
                 tab_state_id=tab_state_id,
@@ -260,18 +291,18 @@ class TableSchemaView(BaseSupersetView):
     @expose("/<int:table_schema_id>", methods=("DELETE",))
     def delete(self, table_schema_id: int) -> FlaskResponse:
         try:
-            tab_state_id = (
-                db.session.query(TableSchema.tab_state_id)
-                .filter_by(id=table_schema_id)
-                .scalar()
-            )
+            tab_state_id = db.session.execute(
+                select(TableSchema.tab_state_id).filter_by(id=table_schema_id)
+            ).scalar()
             if tab_state_id is None:
                 return json_error_response(__("Not found"), status=404)
             owner_id = _get_owner_id(tab_state_id)
             if owner_id is None or owner_id != get_user_id():
                 return json_error_response(__("Forbidden"), status=403)
-            db.session.query(TableSchema).filter_by(id=table_schema_id).delete(
-                synchronize_session=False
+            db.session.execute(
+                delete(TableSchema)
+                .filter_by(id=table_schema_id)
+                .execution_options(synchronize_session=False)
             )
             db.session.commit()
             return json_success(json.dumps("OK"))
@@ -283,19 +314,19 @@ class TableSchemaView(BaseSupersetView):
     @expose("/<int:table_schema_id>/expanded", methods=("POST",))
     def expanded(self, table_schema_id: int) -> FlaskResponse:
         try:
-            tab_state_id = (
-                db.session.query(TableSchema.tab_state_id)
-                .filter_by(id=table_schema_id)
-                .scalar()
-            )
+            tab_state_id = db.session.execute(
+                select(TableSchema.tab_state_id).filter_by(id=table_schema_id)
+            ).scalar()
             if tab_state_id is None:
                 return json_error_response(__("Not found"), status=404)
             owner_id = _get_owner_id(tab_state_id)
             if owner_id is None or owner_id != get_user_id():
                 return json_error_response(__("Forbidden"), status=403)
             payload = json.loads(request.form["expanded"])
-            db.session.query(TableSchema).filter_by(id=table_schema_id).update(
-                {"expanded": payload}
+            db.session.execute(
+                update(TableSchema)
+                .filter_by(id=table_schema_id)
+                .values(expanded=payload)
             )
             db.session.commit()
             response = json.dumps({"id": table_schema_id, "expanded": payload})
