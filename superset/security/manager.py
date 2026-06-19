@@ -52,7 +52,7 @@ from flask_appbuilder.security.views import (
 from flask_babel import lazy_gettext as _
 from flask_login import AnonymousUserMixin, LoginManager
 from jwt.api_jwt import _jwt_global_obj
-from sqlalchemy import and_, func as sa_func, inspect, or_
+from sqlalchemy import and_, delete, func as sa_func, inspect, or_, select
 from sqlalchemy.engine.base import Connection
 from sqlalchemy.orm import eagerload, joinedload
 from sqlalchemy.orm.exc import MultipleResultsFound
@@ -403,9 +403,9 @@ def _native_filter_allowed_targets(
     if not native_filter_id or not dashboard_id:
         return None
 
-    dashboard = (
-        db.session.query(Dashboard).filter(Dashboard.id == dashboard_id).one_or_none()
-    )
+    dashboard = db.session.execute(
+        select(Dashboard).where(Dashboard.id == dashboard_id)
+    ).scalar_one_or_none()
     if dashboard is None or not dashboard.json_metadata:
         return None
     try:
@@ -1160,9 +1160,9 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             form_data.get("slice_id") == 0
             and (chart_id := form_data.get("chart_id"))
             and (
-                slc := self.session.query(Slice)
-                .filter(Slice.id == chart_id)
-                .one_or_none()
+                slc := self.session.execute(
+                    select(Slice).where(Slice.id == chart_id)
+                ).scalar_one_or_none()
             )
             and slc in dashboard.slices
             and slc.datasource == datasource
@@ -1335,9 +1335,9 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         from superset.connectors.sqla.models import SqlaTable
 
         user_datasources.update(
-            self.session.query(SqlaTable)
-            .filter(get_dataset_access_filters(SqlaTable))
-            .all()
+            self.session.execute(
+                select(SqlaTable).where(get_dataset_access_filters(SqlaTable))
+            ).scalars().all()
         )
 
         # group all datasources by database
@@ -1370,8 +1370,8 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         return True
 
     def user_view_menu_names(self, permission_name: str) -> set[str]:
-        base_query = (
-            self.session.query(self.viewmenu_model.name)
+        base_stmt = (
+            select(self.viewmenu_model.name)
             .join(self.permissionview_model)
             .join(self.permission_model)
             .join(assoc_permissionview_role)
@@ -1388,8 +1388,8 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             ]
             if not role_ids:
                 return set()
-            view_menu_names = (
-                base_query.filter(self.role_model.id.in_(role_ids)).filter(
+            view_menu_names = self.session.execute(
+                base_stmt.where(self.role_model.id.in_(role_ids)).where(
                     self.permission_model.name == permission_name
                 )
             ).all()
@@ -1413,14 +1413,16 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                 ),
             )
 
-            view_menu_names = base_query.filter(user_roles_filter).all()
+            view_menu_names = self.session.execute(
+                base_stmt.where(user_roles_filter)
+            ).all()
             return {s.name for s in view_menu_names}
 
         # Properly treat anonymous user
         if public_role := self.get_public_role():
             # filter by public role
-            view_menu_names = (
-                base_query.filter(self.role_model.id == public_role.id).filter(
+            view_menu_names = self.session.execute(
+                base_stmt.where(self.role_model.id == public_role.id).where(
                     self.permission_model.name == permission_name
                 )
             ).all()
@@ -1495,12 +1497,12 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
 
         # datasource_access
         if perms := self.user_view_menu_names("datasource_access"):
-            tables = (
-                self.session.query(SqlaTable.schema)
-                .filter(SqlaTable.database_id == database.id)
-                .filter(or_(SqlaTable.perm.in_(perms)))  # type: ignore[union-attr]
+            tables = self.session.execute(
+                select(SqlaTable.schema)
+                .where(SqlaTable.database_id == database.id)
+                .where(or_(SqlaTable.perm.in_(perms)))  # type: ignore[union-attr]
                 .distinct()
-            )
+            ).all()
             accessible_schemas.update(
                 {
                     table.schema or default_schema  # type: ignore
@@ -1555,12 +1557,12 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
 
         # datasource_access
         if perms := self.user_view_menu_names("datasource_access"):
-            tables = (
-                self.session.query(SqlaTable.schema)
-                .filter(SqlaTable.database_id == database.id)
-                .filter(or_(SqlaTable.perm.in_(perms)))  # type: ignore[union-attr]
+            tables = self.session.execute(
+                select(SqlaTable.schema)
+                .where(SqlaTable.database_id == database.id)
+                .where(or_(SqlaTable.perm.in_(perms)))  # type: ignore[union-attr]
                 .distinct()
-            )
+            ).all()
             accessible_catalogs.update(
                 {
                     table.catalog or default_catalog  # type: ignore
@@ -1710,7 +1712,7 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             merge_pv("catalog_access", datasource.get_catalog_perm())
 
         logger.info("Creating missing database permissions.")
-        for database in self.session.query(models.Database).all():
+        for database in self.session.execute(select(models.Database)).scalars():
             merge_pv("database_access", database.perm)
 
         logger.info("Creating missing semantic layer and view permissions.")
@@ -1726,14 +1728,14 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             SemanticView,
         )
 
-        for layer in self.session.query(SemanticLayer).all():
+        for layer in self.session.execute(select(SemanticLayer)).scalars():
             perm = layer.get_perm()
             if layer.perm != perm:
                 layer.perm = perm
             if ("datasource_access", perm) not in existing_pvs:
                 self.add_permission_view_menu("datasource_access", perm)
 
-        for view in self.session.query(SemanticView).all():
+        for view in self.session.execute(select(SemanticView)).scalars():
             perm = view.get_perm()
             if view.perm != perm:
                 view.perm = perm
@@ -1746,15 +1748,17 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         """
 
         logger.info("Cleaning faulty perms")
-        pvms = self.session.query(PermissionView).filter(
-            or_(
-                PermissionView.permission  # pylint: disable=singleton-comparison
-                == None,  # noqa: E711
-                PermissionView.view_menu  # pylint: disable=singleton-comparison
-                == None,  # noqa: E711
+        deleted_count = self.session.execute(
+            delete(PermissionView).where(
+                or_(
+                    PermissionView.permission  # pylint: disable=singleton-comparison
+                    == None,  # noqa: E711
+                    PermissionView.view_menu  # pylint: disable=singleton-comparison
+                    == None,  # noqa: E711
+                )
             )
-        )
-        if deleted_count := pvms.delete():
+        ).rowcount
+        if deleted_count:
             logger.info("Deleted %i faulty permissions", deleted_count)
 
     def sync_role_definitions(self) -> None:
@@ -1798,12 +1802,12 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         Gets list of all PVM
         """
         pvms = (
-            self.session.query(self.permissionview_model)
-            .options(
-                eagerload(self.permissionview_model.permission),
-                eagerload(self.permissionview_model.view_menu),
-            )
-            .all()
+            self.session.execute(
+                select(self.permissionview_model).options(
+                    eagerload(self.permissionview_model.permission),
+                    eagerload(self.permissionview_model.view_menu),
+                )
+            ).scalars().all()
         )
         return [p for p in pvms if p.permission and p.view_menu]
 
@@ -1813,7 +1817,7 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         definition
         """
         role_from_permissions_names = self.builtin_roles.get(role_name, [])
-        all_pvms = self.session.query(PermissionView).all()
+        all_pvms = self.session.execute(select(PermissionView)).scalars().all()
         role_from_permissions = []
         for pvm_regex in role_from_permissions_names:
             view_name_regex = pvm_regex[0]
@@ -1830,10 +1834,9 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         """
         Find a List of models by a list of ids, if defined applies `base_filter`
         """
-        query = self.session.query(self.role_model).filter(
-            self.role_model.id.in_(role_ids)
-        )
-        return query.all()
+        return self.session.execute(
+            select(self.role_model).where(self.role_model.id.in_(role_ids))
+        ).scalars().all()
 
     def copy_role(
         self, role_from_name: str, role_to_name: str, merge: bool = True
@@ -2132,17 +2135,18 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         )
         # Clean database schema permissions
         schema_pvms = (
-            self.session.query(self.permissionview_model)
-            .join(self.permission_model)
-            .join(self.viewmenu_model)
-            .filter(
-                or_(
-                    self.permission_model.name == "schema_access",
-                    self.permission_model.name == "catalog_access",
+            self.session.execute(
+                select(self.permissionview_model)
+                .join(self.permission_model)
+                .join(self.viewmenu_model)
+                .where(
+                    or_(
+                        self.permission_model.name == "schema_access",
+                        self.permission_model.name == "catalog_access",
+                    )
                 )
-            )
-            .filter(self.viewmenu_model.name.like(f"[{database_name}].[%]"))
-            .all()
+                .where(self.viewmenu_model.name.like(f"[{database_name}].[%]"))
+            ).scalars().all()
         )
         for schema_pvm in schema_pvms:
             self._delete_pvm_on_sqla_event(mapper, connection, pvm=schema_pvm)
@@ -2231,9 +2235,9 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         chart_table = Slice.__table__  # pylint: disable=no-member
         new_database_name = target.database_name
         datasets = (
-            self.session.query(SqlaTable)
-            .filter(SqlaTable.database_id == target.id)
-            .all()
+            self.session.execute(
+                select(SqlaTable).where(SqlaTable.database_id == target.id)
+            ).scalars().all()
         )
         updated_view_menus: list[ViewMenu] = []
         for dataset in datasets:
@@ -2310,7 +2314,7 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             logger.warning(
                 "Dataset has no database will retry with database_id to set permission"
             )
-            database = self.session.query(Database).get(target.database_id)
+            database = self.session.get(Database, target.database_id)
             dataset_perm = self.get_dataset_perm(
                 target.id, target.table_name, database.database_name
             )
@@ -3386,9 +3390,9 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                     form_data
                     and (dashboard_id := form_data.get("dashboardId"))
                     and (
-                        dashboard_ := self.session.query(Dashboard)
-                        .filter(Dashboard.id == dashboard_id)
-                        .one_or_none()
+                        dashboard_ := self.session.execute(
+                            select(Dashboard).where(Dashboard.id == dashboard_id)
+                        ).scalar_one_or_none()
                     )
                     and (
                         (is_feature_enabled("DASHBOARD_RBAC") and dashboard_.roles)
@@ -3425,9 +3429,11 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                                         (
                                             form_data.get("parent_slice_id") is None
                                             and (
-                                                slc := self.session.query(Slice)
-                                                .filter(Slice.id == slice_id)
-                                                .one_or_none()
+                                                slc := self.session.execute(
+                                                    select(Slice).where(
+                                                        Slice.id == slice_id
+                                                    )
+                                                ).scalar_one_or_none()
                                             )
                                             and slc in dashboard_.slices
                                             and slc.datasource == datasource
@@ -3441,9 +3447,11 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                                                 )
                                             )
                                             and (
-                                                parent_slc := self.session.query(Slice)
-                                                .filter(Slice.id == parent_id)
-                                                .one_or_none()
+                                                parent_slc := self.session.execute(
+                                                    select(Slice).where(
+                                                        Slice.id == parent_id
+                                                    )
+                                                ).scalar_one_or_none()
                                             )
                                             and parent_slc in dashboard_.slices
                                             # Validate child is actually part of parent's config    # noqa: E501
@@ -3542,11 +3550,9 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         utility method normally useful for celery tasks where the session
         need to be scoped
         """
-        return (
-            self.session.query(self.user_model)
-            .filter(self.user_model.username == username)
-            .one_or_none()
-        )
+        return self.session.execute(
+            select(self.user_model).where(self.user_model.username == username)
+        ).scalar_one_or_none()
 
     def find_user_with_relationships(
         self,
@@ -3577,32 +3583,29 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         if username:
             try:
                 if self.auth_username_ci:
-                    return (
-                        self.session.query(self.user_model)
+                    return self.session.execute(
+                        select(self.user_model)
                         .options(*eager)
-                        .filter(
+                        .where(
                             sa_func.lower(self.user_model.username)
                             == sa_func.lower(username)
                         )
-                        .one_or_none()
-                    )
-                return (
-                    self.session.query(self.user_model)
+                    ).scalar_one_or_none()
+                return self.session.execute(
+                    select(self.user_model)
                     .options(*eager)
-                    .filter(self.user_model.username == username)
-                    .one_or_none()
-                )
+                    .where(self.user_model.username == username)
+                ).scalar_one_or_none()
             except MultipleResultsFound:
                 logger.error("Multiple results found for username lookup")
                 return None
         if email:
             try:
-                return (
-                    self.session.query(self.user_model)
+                return self.session.execute(
+                    select(self.user_model)
                     .options(*eager)
-                    .filter(self.user_model.email == email)
-                    .one_or_none()
-                )
+                    .where(self.user_model.email == email)
+                ).scalar_one_or_none()
             except MultipleResultsFound:
                 logger.error("Multiple results found for email lookup")
                 return None
@@ -3667,32 +3670,32 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
 
         user_roles = [role.id for role in self.get_user_roles(g.user)]
         regular_filter_roles = (
-            self.session.query(RLSFilterRoles.c.rls_filter_id)
+            select(RLSFilterRoles.c.rls_filter_id)
             .join(RowLevelSecurityFilter)
-            .filter(
+            .where(
                 RowLevelSecurityFilter.filter_type == RowLevelSecurityFilterType.REGULAR
             )
-            .filter(RLSFilterRoles.c.role_id.in_(user_roles))
+            .where(RLSFilterRoles.c.role_id.in_(user_roles))
         )
         base_filter_roles = (
-            self.session.query(RLSFilterRoles.c.rls_filter_id)
+            select(RLSFilterRoles.c.rls_filter_id)
             .join(RowLevelSecurityFilter)
-            .filter(
+            .where(
                 RowLevelSecurityFilter.filter_type == RowLevelSecurityFilterType.BASE
             )
-            .filter(RLSFilterRoles.c.role_id.in_(user_roles))
+            .where(RLSFilterRoles.c.role_id.in_(user_roles))
         )
-        filter_tables = self.session.query(RLSFilterTables.c.rls_filter_id).filter(
+        filter_tables = select(RLSFilterTables.c.rls_filter_id).where(
             RLSFilterTables.c.table_id == table.id
         )
-        query = (
-            self.session.query(
+        result = self.session.execute(
+            select(
                 RowLevelSecurityFilter.id,
                 RowLevelSecurityFilter.group_key,
                 RowLevelSecurityFilter.clause,
             )
-            .filter(RowLevelSecurityFilter.id.in_(filter_tables))
-            .filter(
+            .where(RowLevelSecurityFilter.id.in_(filter_tables))
+            .where(
                 or_(
                     and_(
                         RowLevelSecurityFilter.filter_type
@@ -3706,8 +3709,7 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                     ),
                 )
             )
-        )
-        result = query.all()
+        ).all()
 
         # Store in request-scoped cache
         if username is not None:
@@ -3751,25 +3753,25 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
 
         user_roles = [role.id for role in self.get_user_roles(g.user)]
         regular_filter_roles = (
-            self.session.query(RLSFilterRoles.c.rls_filter_id)
+            select(RLSFilterRoles.c.rls_filter_id)
             .join(RowLevelSecurityFilter)
-            .filter(
+            .where(
                 RowLevelSecurityFilter.filter_type == RowLevelSecurityFilterType.REGULAR
             )
-            .filter(RLSFilterRoles.c.role_id.in_(user_roles))
+            .where(RLSFilterRoles.c.role_id.in_(user_roles))
         )
         base_filter_roles = (
-            self.session.query(RLSFilterRoles.c.rls_filter_id)
+            select(RLSFilterRoles.c.rls_filter_id)
             .join(RowLevelSecurityFilter)
-            .filter(
+            .where(
                 RowLevelSecurityFilter.filter_type == RowLevelSecurityFilterType.BASE
             )
-            .filter(RLSFilterRoles.c.role_id.in_(user_roles))
+            .where(RLSFilterRoles.c.role_id.in_(user_roles))
         )
 
         # Batch query: get (table_id, filter) pairs for all uncached tables
-        filter_table_pairs = (
-            self.session.query(
+        filter_table_pairs = self.session.execute(
+            select(
                 RLSFilterTables.c.table_id,
                 RowLevelSecurityFilter.id,
                 RowLevelSecurityFilter.group_key,
@@ -3779,8 +3781,8 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                 RowLevelSecurityFilter,
                 RowLevelSecurityFilter.id == RLSFilterTables.c.rls_filter_id,
             )
-            .filter(RLSFilterTables.c.table_id.in_(uncached_ids))
-            .filter(
+            .where(RLSFilterTables.c.table_id.in_(uncached_ids))
+            .where(
                 or_(
                     and_(
                         RowLevelSecurityFilter.filter_type
@@ -3794,8 +3796,7 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
                     ),
                 )
             )
-            .all()
-        )
+        ).all()
 
         # Group results by table_id, storing as named tuples so callers
         # can access .id, .group_key, .clause (matching get_rls_filters output)
@@ -4143,10 +4144,10 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
         # resource's class only — the per-query option is enough here
         # because ``.get()`` resolves directly without going through any
         # framework that strips options.
-        orig_resource = (
-            self.session.query(resource.__class__)
-            .execution_options(**{SKIP_VISIBILITY_FILTER_CLASSES: {resource.__class__}})
-            .get(resource.id)
+        orig_resource = self.session.get(
+            resource.__class__,
+            resource.id,
+            execution_options={SKIP_VISIBILITY_FILTER_CLASSES: {resource.__class__}},
         )
         # Explicit guard: ``orig_resource`` is ``None`` only if a parallel
         # writer hard-deleted the row between the caller's load and this
